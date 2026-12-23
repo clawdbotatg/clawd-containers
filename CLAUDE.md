@@ -102,8 +102,10 @@ cont reset dev                   # spec re-applied automatically
 When the box has `CLAUDE_TOKEN_<NAME>=sk-ant-oat…` lines (from `claude
 setup-token`, valid 1 year) in the harness's gitignored
 `.clawd-harness.env` (or `~/.config/cont/claude-tokens.env`), `cont` is in
-**token mode**: each VM boot picks the token with the most headroom that no
-running VM holds, ships it as `CLAUDE_CODE_OAUTH_TOKEN`, and the guest
+**token mode**: each VM boot picks, among tokens no running VM holds that
+clear the floor (`CONT_MIN_HEADROOM`, 15%), the one whose **week resets
+soonest** (headroom only breaks a tie — unused allowance dies at the reset;
+"most headroom" until 2026-12-23 drained the plan with six days left), ships it as `CLAUDE_CODE_OAUTH_TOKEN`, and the guest
 deletes any old keychain login. No refresh, no custody, no harvest, no
 28-day expiry — and keepalive checks the tokens instead of pinging/alerting
 on the OAuth login dirs. The wrangler's auth + usage gates read the tokens

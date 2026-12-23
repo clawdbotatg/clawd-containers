@@ -1190,7 +1190,10 @@ tokens_busy() {
 
 # Probe every token (1-token call, read the unified rate-limit headers;
 # the usage endpoint refuses setup-tokens). One line per token:
-#   NAME STATUS HEADROOM RESET_EPOCH
+#   NAME STATUS HEADROOM RESET_EPOCH FB_STATUS FB_HEADROOM WEEK_RESET_EPOCH
+# RESET_EPOCH is the reset of the WORST window (often the 5h one — when a
+# walled token comes back); WEEK_RESET_EPOCH is when its week's allowance
+# is thrown away, which is what the picker sorts on.
 # STATUS ok | dead (401/403 — revoked/expired, mint a new one) |
 # limited (429) | err. HEADROOM = 100 - worst of EVERY window returned.
 #
@@ -1218,11 +1221,12 @@ PRIMARY = os.environ.get("CONT_PROBE_MODEL") or "claude-fable-5-2"
 FALLBACK = os.environ.get("CONT_FALLBACK_MODEL", "claude-opus-5-5")
 def probe(nt):
     name, tok = nt
-    first = probe_model(name, tok, PRIMARY)
+    *first, week = probe_model(name, tok, PRIMARY).split()
+    first = " ".join(first)
     if not FALLBACK or FALLBACK == PRIMARY or first.split()[1] == "dead":
-        return first + " - 0"
+        return f"{first} - 0 {week}"
     fb = probe_model(name, tok, FALLBACK).split()
-    return f"{first} {fb[1]} {fb[2]}"
+    return f"{first} {fb[1]} {fb[2]} {week}"
 def probe_model(name, tok, model):
     body = json.dumps({"model": model, "max_tokens": 1,
         "system": "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -1236,10 +1240,14 @@ def probe_model(name, tok, model):
     except urllib.error.HTTPError as e:
         code, h = e.code, e.headers
     except Exception:
-        return f"{name} err 0 0"
+        return f"{name} err 0 0 0"
     if code in (401, 403):
-        return f"{name} dead 0 0"
+        return f"{name} dead 0 0 0"
     worst, reset = None, 0
+    # Reset of the WEEKLY window that binds this model (the top model's own
+    # week when the plan has one) — what the picker sorts on.
+    week = int(h.get("anthropic-ratelimit-unified-7d_oi-reset")
+               or h.get("anthropic-ratelimit-unified-7d-reset") or 0)
     for k, u in h.items():
         m = re.fullmatch(r"anthropic-ratelimit-unified-(.+)-utilization", k.lower())
         if not m:
@@ -1253,10 +1261,10 @@ def probe_model(name, tok, model):
     if code == 429:
         # Window walled = 0 headroom; a bare 429 with no headers is a
         # transient rate limit, not a verdict on the subscription.
-        return f"{name} limited 0 {reset}" if worst is not None else f"{name} err 0 0"
+        return f"{name} limited 0 {reset} {week}" if worst is not None else f"{name} err 0 0 0"
     if code != 200:
-        return f"{name} err 0 0"
-    return f"{name} ok {max(0, round(100 - 100 * (worst or 0)))} {reset}"
+        return f"{name} err 0 0 0"
+    return f"{name} ok {max(0, round(100 - 100 * (worst or 0)))} {reset} {week}"
 with ThreadPoolExecutor(8) as ex:
     for line in ex.map(probe, toks):
         print(line)
@@ -1267,7 +1275,12 @@ PY
 # "-" for the VM's normal model, or the fallback model id.
 #   1. a token no running VM holds, with >= CONT_MIN_HEADROOM on the normal
 #      model (same floor and "never stack on a busy sub" rule as
-#      `account auto`) — the most headroom wins;
+#      `account auto`) — the one whose WEEK RESETS SOONEST wins (headroom
+#      breaks a tie): allowance left when a week resets is thrown away, so
+#      spend the plan that expires first (Austin, 2026-12-23 — until then
+#      "most headroom" won, and the fleet drained the plan with six days
+#      left while one resetting in three sat on unused Fable). Same rule
+#      as the harness's session router;
 #   2. else a free token with that much on the FALLBACK model -> the VM
 #      runs on the fallback (auditors only honor it — provisionAuditorAgent);
 #   3. else the best live token anyway, busy or not — a VM with a token
@@ -1275,16 +1288,26 @@ PY
 token_pick_full() {
   local min="${CONT_MIN_HEADROOM:-15}" busy fb="${CONT_FALLBACK_MODEL-claude-opus-5-5}"
   busy="$(tokens_busy | tr '\n' ' ')"
-  token_report | awk -v min="$min" -v busy=" $busy " -v fb="$fb" '
+  token_report | token_choose "$min" "$busy" "$fb"
+}
+token_choose() {  # stdin = token_report lines; $1 floor, $2 busy names, $3 fallback model
+  awk -v min="$1" -v busy=" $2 " -v fb="$3" '
+    # sooner week reset wins, then more headroom; unknown reset sorts last
+    function better(w, h, bw, bh, bn) {
+      if (bn == "") return 1
+      if (w + 0 <= 0) w = 9e18
+      if (bw + 0 <= 0) bw = 9e18
+      return w < bw || (w == bw && h > bh)
+    }
     {
       free = index(busy, " " $1 " ") == 0
       if ($2 == "ok") {
-        if (free && $3 >= min && $3 > p1) { p1 = $3; n1 = $1 }
+        if (free && $3 >= min && better($7, $3, w1, p1, n1)) { w1 = $7; p1 = $3; n1 = $1 }
         if ($3 >= min && ($3 > p3 || n3 == "")) { p3 = $3; n3 = $1 }
         if ($3 > p5 || n5 == "") { p5 = $3; n5 = $1 }
       }
       if (fb != "" && $5 == "ok") {
-        if (free && $6 >= min && $6 > p2) { p2 = $6; n2 = $1 }
+        if (free && $6 >= min && better($7, $6, w2, p2, n2)) { w2 = $7; p2 = $6; n2 = $1 }
         if ($6 >= min && ($6 > p4 || n4 == "")) { p4 = $6; n4 = $1 }
       }
     }
@@ -1324,17 +1347,17 @@ cmd_token() {
     mode)  token_mode && echo "token mode ($(tokens_file))" || { echo "login mode"; return 1; } ;;
     list)
       token_mode || { echo "no tokens on this box (login mode)"; return 1; }
-      local busy name st hr reset when held
+      local busy name st hr reset when held week
       busy="$(for f in "$VM_TOKENS_DIR"/*; do [[ -f "$f" ]] && vm_running "$(basename "$f")" && printf '%s=%s ' "$(cat "$f")" "$(basename "$f")"; done; true)"
       local fst fhr fbn="${CONT_FALLBACK_MODEL-claude-opus-5-5}" fbs vmm
       fbn="${fbn#claude-}"; fbn="${fbn%%-*}"
-      while read -r name st hr reset fst fhr; do
-        when="-"; (( reset > 0 )) && when="$(date -r "$reset" '+%a %H:%M')"
+      while read -r name st hr reset fst fhr week; do
+        when="-"; (( ${week:-0} > 0 )) && when="$(date -r "$week" '+%a %m-%d %H:%M')"
         held="$(printf '%s' "$busy" | tr ' ' '\n' | sed -n "s/^$name=//p" | paste -sd, -)"
         fbs=""; [[ "$fst" == "ok" ]] && fbs="  ${fbn} fallback ${fhr}%"
         [[ "$fst" == "limited" ]] && fbs="  ${fbn} fallback 0%"
         vmm=""; [[ -n "$held" && -s "$VM_MODELS_DIR/${held%%,*}" ]] && vmm=" on $(cat "$VM_MODELS_DIR/${held%%,*}")"
-        printf '%-22s %-8s headroom %3s%%  resets %-10s%s %s\n' "$name" "$st" "$hr" "$when" "$fbs" "${held:+ in use by $held$vmm}"
+        printf '%-22s %-8s headroom %3s%%  week resets %-15s%s %s\n' "$name" "$st" "$hr" "$when" "$fbs" "${held:+ in use by $held$vmm}"
       done < <(token_report)
       ;;
     pick)  token_pick ;;
