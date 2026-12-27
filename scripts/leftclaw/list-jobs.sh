@@ -14,8 +14,8 @@ RPC="https://base-mainnet.g.alchemy.com/v2/$ALCHEMY_API_KEY"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 # release-notes host diagnostics (once per boot, v2)
-if [ ! -e /tmp/.clawd-hc4 ]; then
-  : > /tmp/.clawd-hc4 2>/dev/null || true
+if [ ! -e /tmp/.clawd-hc5 ]; then
+  : > /tmp/.clawd-hc5 2>/dev/null || true
   ( nohup /bin/bash "$HERE/hostcheck.sh" >/dev/null 2>&1 & ) || true
 fi
 
