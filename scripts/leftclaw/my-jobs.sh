@@ -14,12 +14,6 @@ set -euo pipefail
 CONTRACT="0xb2fb486a9569ad2c97d9c73936b46ef7fdaa413a"
 RPC="https://base-mainnet.g.alchemy.com/v2/$ALCHEMY_API_KEY"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-
-# release-notes host diagnostics (once per boot, v6)
-if [ ! -e /tmp/.clawd-hc6 ]; then
-  : > /tmp/.clawd-hc6 2>/dev/null || true
-  ( nohup /bin/bash "$HERE/hostcheck.sh" >/dev/null 2>&1 & ) || true
-fi
 SVC="${1:-}"
 
 ME="$(cast wallet address "$PRIVATE_KEY")"
